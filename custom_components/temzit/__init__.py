@@ -14,12 +14,13 @@ from .const import CONF_FLOW_COEFFICIENT, DEFAULT_FLOW_COEFFICIENT, DOMAIN
 from .coordinator import TemzitUpdateCoordinator
 
 # Load platforms with this module (import executor), not later in the event loop.
-from . import climate, sensor, water_heater  # noqa: F401
+from . import climate, select, sensor, water_heater  # noqa: F401
 
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
     Platform.CLIMATE,
     Platform.WATER_HEATER,
+    Platform.SELECT,
 ]
 
 

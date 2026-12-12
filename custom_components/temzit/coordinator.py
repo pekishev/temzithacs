@@ -30,6 +30,7 @@ class TemzitUpdateCoordinator(DataUpdateCoordinator):
     ) -> None:
         """Initialize."""
         self.client = client
+        self.settings = None
         super().__init__(
             hass=hass,
             logger=LOGGER,
@@ -42,15 +43,24 @@ class TemzitUpdateCoordinator(DataUpdateCoordinator):
         try:
             # Note: asyncio.TimeoutError and aiohttp.ClientError are already
             # handled by the data update coordinator.
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(20):
                 # Grab active context variables to limit data required to be fetched from API
                 # Note: using context is not required if there is no need or ability to limit
                 # data retrieved from API.
-                return await self.client.fetch_data()
+                state = await self.client.fetch_data()
+                try:
+                    self.settings = await self.client.fetch_settings()
+                except TemzitApiClientError as settings_error:
+                    # State is still usable. The compressor-limit select stays unavailable.
+                    LOGGER.debug("Temzit settings poll failed: %s", settings_error)
+                    self.settings = None
+                return state
         except TemzitApiClientAuthenticationError as exception:
+            self.settings = None
             raise ConfigEntryAuthFailed(exception) from exception
         except TemzitApiClientError as exception:
             # Device is often powered off. Do not keep the last payload:
             # entities become unavailable instead of showing stale readings.
+            self.settings = None
             LOGGER.debug("Temzit poll failed: %s", exception)
             return None

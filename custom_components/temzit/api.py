@@ -9,6 +9,45 @@ from .failures import decode_failures
 
 _LOGGER = logging.getLogger(__name__)
 
+PACKET_SIZE = 64
+# WiFiControl RecvPacketType: DATA0 / DATA1 are state, SETTINGS is the config block.
+STATE_PACKET_TYPES = frozenset({0x00, 0x01})
+SETTINGS_PACKET_TYPE = 0x02
+# WiFiControl SendPacketType.CHANGE_ONE_SETTING.
+CHANGE_ONE_SETTING = 0x32
+
+
+def packet_checksum_ok(data: bytes) -> bool:
+    """Return True if the packet matches the WiFiControl checksum.
+
+    SimpleClient.getData sums bytes 0..61 and compares that sum with the
+    little-endian word at bytes 62..63.
+    """
+    if len(data) != PACKET_SIZE:
+        return False
+    calculated = sum(data[:62])
+    received = data[62] | (data[63] << 8)
+    return calculated == received
+
+
+def change_one_setting_packet(param: int, value: int) -> bytes:
+    """Build WiFiControl CHANGE_ONE_SETTING (0x32), 8 bytes.
+
+    Layout: command, 0, 0, parameter index, 0, value, 0, checksum.
+    Checksum is the low byte of the sum of the first 7 bytes.
+    """
+    if isinstance(param, bool) or not isinstance(param, int) or not 0 <= param <= 255:
+        raise ValueError(f"Setting index must be 0..255, got {param!r}")
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 255:
+        raise ValueError(f"Setting value must be 0..255, got {value!r}")
+    packet = bytearray(8)
+    packet[0] = CHANGE_ONE_SETTING
+    packet[3] = param
+    packet[5] = value
+    packet[7] = sum(packet[:7]) & 0xFF
+    return bytes(packet)
+
+
 class TemzitApiClientError(Exception):
     """Exception to indicate a general API error."""
 
@@ -36,49 +75,98 @@ class TemzitApiClient:
         self.port = 333
         self.flow_coefficient = flow_coefficient
 
-    async def fetch_data(self) -> "temzit_state":
-        """Fetch current state from the heat pump."""
-        reader = None
+    async def _read_valid_packet(
+        self,
+        reader: asyncio.StreamReader,
+        expected_types: frozenset[int],
+        timeout: float = 5.0,
+        allow_empty: bool = False,
+    ) -> bytes | None:
+        """Read a 64-byte frame of an expected type with a valid checksum.
+
+        Frames with a bad checksum or a different type are skipped. The pump
+        can answer with a leftover state, settings, schedule or Wi-Fi packet.
+        """
+        deadline = asyncio.get_running_loop().time() + timeout
+        received_any = False
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            try:
+                data = await asyncio.wait_for(
+                    reader.readexactly(PACKET_SIZE),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                break
+            except asyncio.IncompleteReadError as err:
+                if err.partial:
+                    received_any = True
+                break
+
+            received_any = True
+            if not packet_checksum_ok(data):
+                _LOGGER.debug(
+                    "Ignoring packet with bad checksum, type=0x%02X, sum=%s, crc=%s",
+                    data[0],
+                    sum(data[:62]),
+                    data[62] | (data[63] << 8),
+                )
+                continue
+            if data[0] not in expected_types:
+                _LOGGER.debug(
+                    "Ignoring packet type 0x%02X, expected %s",
+                    data[0],
+                    ", ".join(f"0x{item:02X}" for item in sorted(expected_types)),
+                )
+                continue
+            _LOGGER.debug("Accepted packet type 0x%02X", data[0])
+            return data
+
+        if allow_empty and not received_any:
+            return None
+        expected = ", ".join(f"0x{item:02X}" for item in sorted(expected_types))
+        raise TemzitApiClientCommunicationError(
+            f"No valid packet with checksum (expected type {expected})"
+        )
+
+    async def _request(
+        self,
+        payload: bytes,
+        expected_types: frozenset[int],
+        *,
+        allow_empty: bool = False,
+    ) -> bytes | None:
+        """Send one command and return the first valid response frame."""
         writer = None
-        _LOGGER.debug("Connecting to %s:%s", self.ip, self.port)
         try:
+            _LOGGER.debug("Connecting to %s:%s", self.ip, self.port)
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(host=self.ip, port=self.port),
-                timeout=5.0
+                timeout=5.0,
             )
-            _LOGGER.debug("Connected, sending command 0x30 0x00")
-            writer.write(b"\x30\x00")
+            writer.write(payload)
             await writer.drain()
-
-            _LOGGER.debug("Waiting for response...")
-            data = await asyncio.wait_for(reader.read(64), timeout=5.0)
-            _LOGGER.debug("Received %d bytes", len(data))
-            
-            if len(data) == 0:
-                _LOGGER.debug("Empty response from device at %s:%s", self.ip, self.port)
-                raise TemzitApiClientCommunicationError("Empty response from device")
-            
-            if len(data) < 2:
-                _LOGGER.debug("Invalid response length: %d bytes (expected at least 2)", len(data))
-                raise TemzitApiClientCommunicationError("Invalid response length")
-            
-            _LOGGER.debug("Successfully fetched data from %s:%s", self.ip, self.port)
-            return temzit_state(data, flow_coefficient=self.flow_coefficient)
+            return await self._read_valid_packet(
+                reader,
+                expected_types,
+                allow_empty=allow_empty,
+            )
+        except TemzitApiClientCommunicationError:
+            raise
         except (ConnectionError, OSError) as exception:
-            _LOGGER.debug("Connection error to %s:%s: %s", self.ip, self.port, exception)
             raise TemzitApiClientCommunicationError(
                 f"Error connecting to {self.ip}:{self.port}: {exception}"
             ) from exception
         except asyncio.TimeoutError as exception:
-            _LOGGER.debug("Timeout connecting to %s:%s", self.ip, self.port)
             raise TemzitApiClientCommunicationError(
                 f"Timeout connecting to {self.ip}:{self.port}"
             ) from exception
-        except TemzitApiClientCommunicationError:
-            # Re-raise our own exceptions
-            raise
         except Exception as exception:
-            _LOGGER.exception("Unexpected error fetching data from %s:%s: %s", self.ip, self.port, exception)
+            _LOGGER.exception(
+                "Unexpected error talking to %s:%s: %s", self.ip, self.port, exception
+            )
             raise TemzitApiClientCommunicationError(
                 f"Unexpected error: {exception}"
             ) from exception
@@ -89,229 +177,161 @@ class TemzitApiClient:
                     await writer.wait_closed()
                 except Exception:
                     pass
+
+    async def fetch_data(self) -> "temzit_state":
+        """Fetch current state from the heat pump."""
+        data = await self._request(b"\x30\x00", STATE_PACKET_TYPES)
+        if data is None:
+            raise TemzitApiClientCommunicationError("Empty response from device")
+        _LOGGER.debug("Successfully fetched data from %s:%s", self.ip, self.port)
+        return temzit_state(data, flow_coefficient=self.flow_coefficient)
 
     async def fetch_settings(self) -> "temzit_settings":
         """Fetch settings from the heat pump."""
-        reader = None
-        writer = None
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host=self.ip, port=self.port),
-                timeout=5.0
-            )
-            writer.write(b"\x34\x00")
-            await writer.drain()
+        data = await self._request(
+            b"\x34\x00",
+            frozenset({SETTINGS_PACKET_TYPE}),
+        )
+        if data is None:
+            raise TemzitApiClientCommunicationError("Empty settings response")
+        return temzit_settings(data)
 
-            data = await asyncio.wait_for(reader.read(64), timeout=5.0)
-            if len(data) == 0:
-                raise TemzitApiClientCommunicationError("Empty response from device")
-            
-            if len(data) < 64:
-                raise TemzitApiClientCommunicationError(f"Invalid response length: {len(data)} (expected 64 for CONFIG_MAIN)")
-            
-            # Check response type: CONFIG_MAIN should be 0x02
-            if data[0] != 0x02:
-                _LOGGER.warning("Unexpected response command: 0x%02X (expected 0x02 CONFIG_MAIN)", data[0])
-            
-            return temzit_settings(data)
-        except (ConnectionError, OSError) as exception:
-            raise TemzitApiClientCommunicationError(
-                f"Error connecting to {self.ip}:{self.port}"
-            ) from exception
-        except asyncio.TimeoutError as exception:
-            raise TemzitApiClientCommunicationError(
-                "Timeout fetching settings"
-            ) from exception
-        except Exception as exception:
-            raise TemzitApiClientCommunicationError(
-                f"Unexpected error: {exception}"
-            ) from exception
-        finally:
-            if writer:
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except Exception:
-                    pass
-
-    async def _send_settings(self, settings: "temzit_settings", max_retries: int = 3, retry_delay: float = 2.0) -> None:
-        """Send settings to the heat pump with retry mechanism.
-        
-        Based on Java SimpleClient.sendPacket() implementation:
-        - Command: 0x35 (SEND_SETTINGS)
-        - Format: 0x35 + 0x1A (26) + 26 bytes data + 4 zero bytes + 1 byte checksum = 32 bytes total
-        - Checksum: sum of bytes 0-30, written to byte 31
-        - In response, device sends ACTUAL_STATE (0x01) packet
-        
-        Args:
-            settings: Settings object to send
-            max_retries: Maximum number of retry attempts (default: 3)
-            retry_delay: Delay between retries in seconds (default: 2.0)
-        """
+    async def _send_payload(
+        self,
+        payload: bytes,
+        description: str,
+        max_retries: int = 3,
+        retry_delay: float = 2.0,
+    ) -> None:
+        """Send one command and accept a state frame as the acknowledgement."""
         last_exception = None
-        
         for attempt in range(1, max_retries + 1):
-            reader = None
-            writer = None
             try:
-                _LOGGER.debug("Attempt %d/%d: Connecting to %s:%s to send settings", attempt, max_retries, self.ip, self.port)
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(host=self.ip, port=self.port),
-                    timeout=5.0
+                _LOGGER.debug(
+                    "Attempt %d/%d: %s to %s:%s: %s",
+                    attempt,
+                    max_retries,
+                    description,
+                    self.ip,
+                    self.port,
+                    payload.hex(),
                 )
-                
-                settings_bytes = settings.to_bytes()
-                if len(settings_bytes) != 32:
-                    raise ValueError(f"Invalid settings packet length: {len(settings_bytes)} (expected 32)")
-                
-                _LOGGER.debug("Sending CFG command (%d bytes): %s", len(settings_bytes), settings_bytes.hex())
-                writer.write(settings_bytes)
-                await writer.drain()
-                
-                # Wait for ACTUAL_STATE response (device responds with 0x01 packet)
-                response = await asyncio.wait_for(reader.read(64), timeout=5.0)
-                _LOGGER.debug("Received response (%d bytes): %s", len(response), response.hex()[:20] if response else "empty")
-                
-                if len(response) == 0:
-                    _LOGGER.warning("No response from device, but settings may have been applied")
-                    # Don't raise error - device might not send response in some cases
+                response = await self._request(
+                    payload,
+                    STATE_PACKET_TYPES,
+                    allow_empty=True,
+                )
+                if response is None:
+                    _LOGGER.warning(
+                        "No response from device after %s, it may still have been applied",
+                        description,
+                    )
                     return
-                
-                # Check if response is ACTUAL_STATE (0x01)
-                if len(response) >= 1:
-                    if response[0] == 0x01:
-                        _LOGGER.debug("Received ACTUAL_STATE response (0x01) - settings accepted")
-                    else:
-                        _LOGGER.warning("Unexpected response command: 0x%02X (expected 0x01 ACTUAL_STATE)", response[0])
-                
-                # Success - return
-                _LOGGER.info("Settings successfully sent to %s:%s (attempt %d/%d)", self.ip, self.port, attempt, max_retries)
+                _LOGGER.info(
+                    "%s applied at %s:%s (attempt %d/%d), response type 0x%02X",
+                    description,
+                    self.ip,
+                    self.port,
+                    attempt,
+                    max_retries,
+                    response[0],
+                )
                 return
-                
-            except (ConnectionError, OSError) as exception:
+            except TemzitApiClientCommunicationError as exception:
                 last_exception = exception
-                _LOGGER.warning("Connection error sending settings to %s:%s (attempt %d/%d): %s", 
-                              self.ip, self.port, attempt, max_retries, exception)
+                _LOGGER.warning(
+                    "Error sending %s to %s:%s (attempt %d/%d): %s",
+                    description,
+                    self.ip,
+                    self.port,
+                    attempt,
+                    max_retries,
+                    exception,
+                )
                 if attempt < max_retries:
-                    _LOGGER.info("Retrying in %.1f seconds...", retry_delay)
                     await asyncio.sleep(retry_delay)
                     continue
-                else:
-                    _LOGGER.error("Failed to send settings after %d attempts", max_retries)
-                    raise TemzitApiClientCommunicationError(
-                        f"Error connecting to {self.ip}:{self.port} after {max_retries} attempts: {exception}"
-                    ) from exception
-                    
-            except asyncio.TimeoutError as exception:
-                last_exception = exception
-                _LOGGER.warning("Timeout sending settings to %s:%s (attempt %d/%d)", 
-                              self.ip, self.port, attempt, max_retries)
-                if attempt < max_retries:
-                    _LOGGER.info("Retrying in %.1f seconds...", retry_delay)
-                    await asyncio.sleep(retry_delay)
-                    continue
-                else:
-                    _LOGGER.error("Timeout sending settings after %d attempts", max_retries)
-                    raise TemzitApiClientCommunicationError(
-                        f"Timeout sending settings to {self.ip}:{self.port} after {max_retries} attempts"
-                    ) from exception
-                    
+                raise
             except Exception as exception:
                 last_exception = exception
-                _LOGGER.warning("Unexpected error sending settings (attempt %d/%d): %s", attempt, max_retries, exception)
+                _LOGGER.exception(
+                    "Unexpected error sending %s (attempt %d/%d)",
+                    description,
+                    attempt,
+                    max_retries,
+                )
                 if attempt < max_retries:
-                    _LOGGER.info("Retrying in %.1f seconds...", retry_delay)
                     await asyncio.sleep(retry_delay)
                     continue
-                else:
-                    _LOGGER.exception("Failed to send settings after %d attempts", max_retries)
-                    raise TemzitApiClientCommunicationError(
-                        f"Unexpected error after {max_retries} attempts: {exception}"
-                    ) from exception
-                    
-            finally:
-                if writer:
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
-        
-        # Should not reach here, but just in case
+                raise TemzitApiClientCommunicationError(
+                    f"Unexpected error after {max_retries} attempts: {exception}"
+                ) from exception
+
         if last_exception:
             raise TemzitApiClientCommunicationError(
-                f"Failed to send settings after {max_retries} attempts"
+                f"Failed to send {description} after {max_retries} attempts"
             ) from last_exception
 
+    async def _send_one_setting(self, param: int, value: int) -> None:
+        """Change a single settings byte. Other settings stay on the device."""
+        packet = change_one_setting_packet(param, value)
+        await self._send_payload(packet, f"setting {param}={value}")
+
+    async def _send_settings(self, settings: "temzit_settings") -> None:
+        """Send the whole 26-byte settings block (WiFiControl SEND_SETTINGS, 0x35)."""
+        settings_bytes = settings.to_bytes()
+        if len(settings_bytes) != 32:
+            raise ValueError(
+                f"Invalid settings packet length: {len(settings_bytes)} (expected 32)"
+            )
+        await self._send_payload(settings_bytes, "settings block")
+
     async def set_target_temperature(self, temperature: float) -> None:
-        """Set target temperature for heating (0-50°C).
-        
-        Fetches current settings, modifies only the target temperature,
-        and sends settings back to preserve other parameters.
-        
-        Protocol reference: https://temzit.ru/downloads/HM_Protocol.pdf
-        """
-        # Validate temperature range
+        """Set target water temperature (settings byte 2, degrees Celsius)."""
         temp_int = int(round(temperature))
         if not 0 <= temp_int <= 50:
             raise ValueError(f"Temperature must be between 0 and 50°C, got {temperature}")
-        
-        # Fetch current settings to preserve all other parameters
-        current_settings = await self.fetch_settings()
-        
-        # Modify target water temperature
-        # According to protocol: Тводы (target water temp) is at offset 2 in settings array
-        current_settings.set_byte(2, temp_int)
-        
-        _LOGGER.info("Setting target heating temperature to %d°C (preserving other settings)", temp_int)
-        
-        # Send modified settings back
-        await self._send_settings(current_settings)
+        _LOGGER.info("Setting target heating temperature to %d°C", temp_int)
+        await self._send_one_setting(2, temp_int)
 
     async def set_target_hotwater_temperature(self, temperature: float) -> None:
-        """Set target temperature for hot water (0-60°C).
-        
-        Fetches current settings, modifies only the hot water target temperature,
-        and sends settings back to preserve other parameters.
-        
-        Protocol reference: https://temzit.ru/downloads/HM_Protocol.pdf
-        """
-        # Validate temperature range
+        """Set target hot water temperature (settings byte 7, degrees Celsius)."""
         temp_int = int(round(temperature))
         if not 0 <= temp_int <= 60:
-            raise ValueError(f"Hot water temperature must be between 0 and 60°C, got {temperature}")
-        
-        # Fetch current settings to preserve all other parameters
-        current_settings = await self.fetch_settings()
-        
-        # Modify target hot water temperature
-        # According to protocol: Тгвс (target hot water temp) is at offset 7 in settings array
-        current_settings.set_byte(7, temp_int)
-        
-        _LOGGER.info("Setting target hot water temperature to %d°C (preserving other settings)", temp_int)
-        
-        # Send modified settings back
-        await self._send_settings(current_settings)
+            raise ValueError(
+                f"Hot water temperature must be between 0 and 60°C, got {temperature}"
+            )
+        _LOGGER.info("Setting target hot water temperature to %d°C", temp_int)
+        await self._send_one_setting(7, temp_int)
 
-    async def set_hvac_mode(self, mode: str) -> None:
-        """Set HVAC mode (on/off).
-        
-        Fetches current settings, modifies only the state,
-        and sends settings back to preserve other parameters.
+    async def set_operation_mode(self, mode: int) -> None:
+        """Set the operating mode in settings byte 0.
+
+        WiFiControl list: 0 stop, 1 heat, 2 fast heat, 3 heater only, 4 cool.
         """
-        # Fetch current settings
-        current_settings = await self.fetch_settings()
-        
-        # Modify mode (Режим) at offset 0 in settings array
-        # According to protocol: Режим is at offset 0
-        # 0 = off, non-zero = on
-        state_value = 1 if mode.lower() == "on" else 0
-        current_settings.set_byte(0, state_value)
-        
-        _LOGGER.info("Setting HVAC mode to %s (state=%d)", mode, state_value)
-        
-        # Send modified settings
-        await self._send_settings(current_settings)
+        if isinstance(mode, bool) or not isinstance(mode, int) or not 0 <= mode <= 4:
+            raise ValueError(
+                "Operation mode must be 0..4 "
+                "(stop, heat, fast heat, heater only, cool), "
+                f"got {mode!r}"
+            )
+        _LOGGER.info("Setting operation mode to %s", mode)
+        await self._send_one_setting(0, mode)
+
+    async def set_compressor_power_limit(self, index: int) -> None:
+        """Set compressor power limit.
+
+        WiFiControl stores the KKBlimit list index in settings byte 9:
+        0 is no limit, 1 is 10%, ..., 9 is 90%.
+        """
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index <= 9:
+            raise ValueError(
+                "Compressor power limit index must be 0 (no limit) or 1..9 (10%..90%), "
+                f"got {index!r}"
+            )
+        label = "no limit" if index == 0 else f"{index * 10}%"
+        _LOGGER.info("Setting compressor power limit to %s", label)
+        await self._send_one_setting(9, index)
 
 class temzit_state:
     def __init__(
@@ -510,6 +530,16 @@ class temzit_settings:
         """Convert bytes to integer (for reading from response)."""
         return int.from_bytes(self.data[s:e], byteorder="little", signed=True)
     
+    @property
+    def mode(self) -> int:
+        """Operating mode from settings byte 0."""
+        return self.data[0] & 0xFF
+
+    @property
+    def compressor_limit_index(self) -> int:
+        """KKBlimit index from settings byte 9. 0 means no limit."""
+        return self.data[9] & 0xFF
+
     def set_byte(self, offset: int, value: int) -> None:
         """Set a single byte at offset (0-25 for settings array).
         
