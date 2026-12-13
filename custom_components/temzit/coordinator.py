@@ -43,24 +43,24 @@ class TemzitUpdateCoordinator(DataUpdateCoordinator):
         try:
             # Note: asyncio.TimeoutError and aiohttp.ClientError are already
             # handled by the data update coordinator.
-            async with asyncio.timeout(20):
-                # Grab active context variables to limit data required to be fetched from API
-                # Note: using context is not required if there is no need or ability to limit
-                # data retrieved from API.
-                state = await self.client.fetch_data()
+            async with asyncio.timeout(30):
+                # The controller accepts one TCP session at a time. A settings
+                # request sent immediately after a state request is dropped, so
+                # the compressor-limit select never receives its packet.
+                # Settings first, then a pause, then state: that order answers both.
                 try:
                     self.settings = await self.client.fetch_settings()
                 except TemzitApiClientError as settings_error:
-                    # State is still usable. The compressor-limit select stays unavailable.
-                    LOGGER.debug("Temzit settings poll failed: %s", settings_error)
-                    self.settings = None
-                return state
+                    LOGGER.debug(
+                        "Temzit settings poll failed, keeping the previous settings: %s",
+                        settings_error,
+                    )
+                await asyncio.sleep(2)
+                return await self.client.fetch_data()
         except TemzitApiClientAuthenticationError as exception:
-            self.settings = None
             raise ConfigEntryAuthFailed(exception) from exception
         except TemzitApiClientError as exception:
             # Device is often powered off. Do not keep the last payload:
             # entities become unavailable instead of showing stale readings.
-            self.settings = None
             LOGGER.debug("Temzit poll failed: %s", exception)
             return None
