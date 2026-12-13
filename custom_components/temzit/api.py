@@ -13,8 +13,6 @@ PACKET_SIZE = 64
 # WiFiControl RecvPacketType: DATA0 / DATA1 are state, SETTINGS is the config block.
 STATE_PACKET_TYPES = frozenset({0x00, 0x01})
 SETTINGS_PACKET_TYPE = 0x02
-# WiFiControl SendPacketType.CHANGE_ONE_SETTING.
-CHANGE_ONE_SETTING = 0x32
 
 
 def packet_checksum_ok(data: bytes) -> bool:
@@ -28,24 +26,6 @@ def packet_checksum_ok(data: bytes) -> bool:
     calculated = sum(data[:62])
     received = data[62] | (data[63] << 8)
     return calculated == received
-
-
-def change_one_setting_packet(param: int, value: int) -> bytes:
-    """Build WiFiControl CHANGE_ONE_SETTING (0x32), 8 bytes.
-
-    Layout: command, 0, 0, parameter index, 0, value, 0, checksum.
-    Checksum is the low byte of the sum of the first 7 bytes.
-    """
-    if isinstance(param, bool) or not isinstance(param, int) or not 0 <= param <= 255:
-        raise ValueError(f"Setting index must be 0..255, got {param!r}")
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 255:
-        raise ValueError(f"Setting value must be 0..255, got {value!r}")
-    packet = bytearray(8)
-    packet[0] = CHANGE_ONE_SETTING
-    packet[3] = param
-    packet[5] = value
-    packet[7] = sum(packet[:7]) & 0xFF
-    return bytes(packet)
 
 
 class TemzitApiClientError(Exception):
@@ -74,6 +54,9 @@ class TemzitApiClient:
         self.ip = ip
         self.port = 333
         self.flow_coefficient = flow_coefficient
+        self._connection_lock = asyncio.Lock()
+        self._settings_lock = asyncio.Lock()
+        self._next_request_at = 0.0
 
     async def _read_valid_packet(
         self,
@@ -138,6 +121,26 @@ class TemzitApiClient:
         *,
         allow_empty: bool = False,
     ) -> bytes | None:
+        """Serialize TCP sessions and let the controller release the previous one."""
+        async with self._connection_lock:
+            loop = asyncio.get_running_loop()
+            delay = self._next_request_at - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                return await self._exchange(
+                    payload, expected_types, allow_empty=allow_empty
+                )
+            finally:
+                self._next_request_at = loop.time() + 2.0
+
+    async def _exchange(
+        self,
+        payload: bytes,
+        expected_types: frozenset[int],
+        *,
+        allow_empty: bool = False,
+    ) -> bytes | None:
         """Send one command and return the first valid response frame."""
         writer = None
         try:
@@ -180,7 +183,7 @@ class TemzitApiClient:
 
     async def fetch_data(self) -> "temzit_state":
         """Fetch current state from the heat pump."""
-        data = await self._request(b"\x30\x00", STATE_PACKET_TYPES)
+        data = await self._read_request(b"\x30\x00", STATE_PACKET_TYPES)
         if data is None:
             raise TemzitApiClientCommunicationError("Empty response from device")
         _LOGGER.debug("Successfully fetched data from %s:%s", self.ip, self.port)
@@ -188,7 +191,7 @@ class TemzitApiClient:
 
     async def fetch_settings(self) -> "temzit_settings":
         """Fetch settings from the heat pump."""
-        data = await self._request(
+        data = await self._read_request(
             b"\x34\x00",
             frozenset({SETTINGS_PACKET_TYPE}),
         )
@@ -196,142 +199,100 @@ class TemzitApiClient:
             raise TemzitApiClientCommunicationError("Empty settings response")
         return temzit_settings(data)
 
-    async def _send_payload(
-        self,
-        payload: bytes,
-        description: str,
-        max_retries: int = 3,
-        retry_delay: float = 2.0,
-    ) -> None:
-        """Send one command and accept a state frame as the acknowledgement."""
-        last_exception = None
-        for attempt in range(1, max_retries + 1):
+    async def _read_request(
+        self, payload: bytes, expected_types: frozenset[int]
+    ) -> bytes:
+        """Retry reads while the controller releases its previous TCP session.
+
+        A settings transaction can succeed while the following state connection
+        is briefly refused. Keep that recovery inside the poll so entities do
+        not become unavailable after a single refusal. _request applies the
+        session cooldown between attempts; CFG writes never use this helper.
+        """
+        for attempt in range(1, 4):
             try:
+                data = await self._request(payload, expected_types)
+                if data is None:
+                    raise TemzitApiClientCommunicationError("Empty read response")
+                return data
+            except TemzitApiClientCommunicationError as err:
+                if attempt == 3:
+                    raise
                 _LOGGER.debug(
-                    "Attempt %d/%d: %s to %s:%s: %s",
-                    attempt,
-                    max_retries,
-                    description,
-                    self.ip,
-                    self.port,
-                    payload.hex(),
+                    "Read 0x%02X failed (%d/3), retrying after TCP cooldown: %s",
+                    payload[0], attempt, err,
                 )
-                response = await self._request(
-                    payload,
-                    STATE_PACKET_TYPES,
-                    allow_empty=True,
-                )
-                if response is None:
-                    _LOGGER.warning(
-                        "No response from device after %s, it may still have been applied",
-                        description,
-                    )
-                    return
-                _LOGGER.info(
-                    "%s applied at %s:%s (attempt %d/%d), response type 0x%02X",
-                    description,
-                    self.ip,
-                    self.port,
-                    attempt,
-                    max_retries,
-                    response[0],
-                )
-                return
-            except TemzitApiClientCommunicationError as exception:
-                last_exception = exception
-                _LOGGER.warning(
-                    "Error sending %s to %s:%s (attempt %d/%d): %s",
-                    description,
-                    self.ip,
-                    self.port,
-                    attempt,
-                    max_retries,
-                    exception,
-                )
-                if attempt < max_retries:
-                    await asyncio.sleep(retry_delay)
-                    continue
-                raise
-            except Exception as exception:
-                last_exception = exception
-                _LOGGER.exception(
-                    "Unexpected error sending %s (attempt %d/%d)",
-                    description,
-                    attempt,
-                    max_retries,
-                )
-                if attempt < max_retries:
-                    await asyncio.sleep(retry_delay)
-                    continue
-                raise TemzitApiClientCommunicationError(
-                    f"Unexpected error after {max_retries} attempts: {exception}"
-                ) from exception
-
-        if last_exception:
-            raise TemzitApiClientCommunicationError(
-                f"Failed to send {description} after {max_retries} attempts"
-            ) from last_exception
-
-    async def _send_one_setting(self, param: int, value: int) -> None:
-        """Change a single settings byte. Other settings stay on the device."""
-        packet = change_one_setting_packet(param, value)
-        await self._send_payload(packet, f"setting {param}={value}")
+        raise AssertionError("Unreachable read retry state")
 
     async def _send_settings(self, settings: "temzit_settings") -> None:
-        """Send the whole 26-byte settings block (WiFiControl SEND_SETTINGS, 0x35)."""
-        settings_bytes = settings.to_bytes()
-        if len(settings_bytes) != 32:
-            raise ValueError(
-                f"Invalid settings packet length: {len(settings_bytes)} (expected 32)"
-            )
-        await self._send_payload(settings_bytes, "settings block")
+        """Send the same 26-byte CFG block as WiFiControl, once only.
+
+        A state response or silence does not confirm that settings were saved.
+        The caller must read the configuration back before reporting success.
+        """
+        await self._request(
+            settings.to_bytes(), STATE_PACKET_TYPES, allow_empty=True
+        )
+
+    async def _update_setting(self, offset: int, value: int) -> None:
+        """Read, change one byte, write once, and verify the entire writable block."""
+        async with self._settings_lock:
+            settings = await self.fetch_settings()
+            if settings.data[offset] == value:
+                return
+            settings.set_byte(offset, value)
+            try:
+                await self._send_settings(settings)
+            except TemzitApiClientCommunicationError as err:
+                # The command may already have reached the device. Do not retry
+                # a flash write; determine the outcome with a read instead.
+                _LOGGER.warning("CFG response failed; checking saved settings: %s", err)
+            try:
+                saved = await self.fetch_settings()
+            except TemzitApiClientError as err:
+                raise TemzitApiClientCommunicationError(
+                    "Cannot verify saved settings; the write outcome is unknown"
+                ) from err
+            changed = [
+                index for index, (expected, actual) in enumerate(
+                    zip(settings.data, saved.data)
+                ) if expected != actual
+            ]
+            if changed:
+                raise TemzitApiClientCommunicationError(
+                    f"Settings verification failed at offsets {changed}; "
+                    "the command was not retried"
+                )
+            _LOGGER.info("Verified setting %d=%d and preserved other settings", offset, value)
 
     async def set_target_temperature(self, temperature: float) -> None:
-        """Set target water temperature (settings byte 2, degrees Celsius)."""
+        """Set target water temperature using the existing CFG format."""
         temp_int = int(round(temperature))
         if not 0 <= temp_int <= 50:
             raise ValueError(f"Temperature must be between 0 and 50°C, got {temperature}")
-        _LOGGER.info("Setting target heating temperature to %d°C", temp_int)
-        await self._send_one_setting(2, temp_int)
+        await self._update_setting(2, temp_int)
 
     async def set_target_hotwater_temperature(self, temperature: float) -> None:
-        """Set target hot water temperature (settings byte 7, degrees Celsius)."""
+        """Set target hot water temperature using the existing CFG format."""
         temp_int = int(round(temperature))
         if not 0 <= temp_int <= 60:
             raise ValueError(
                 f"Hot water temperature must be between 0 and 60°C, got {temperature}"
             )
-        _LOGGER.info("Setting target hot water temperature to %d°C", temp_int)
-        await self._send_one_setting(7, temp_int)
+        await self._update_setting(7, temp_int)
 
-    async def set_operation_mode(self, mode: int) -> None:
-        """Set the operating mode in settings byte 0.
-
-        WiFiControl list: 0 stop, 1 heat, 2 fast heat, 3 heater only, 4 cool.
-        """
-        if isinstance(mode, bool) or not isinstance(mode, int) or not 0 <= mode <= 4:
-            raise ValueError(
-                "Operation mode must be 0..4 "
-                "(stop, heat, fast heat, heater only, cool), "
-                f"got {mode!r}"
-            )
-        _LOGGER.info("Setting operation mode to %s", mode)
-        await self._send_one_setting(0, mode)
+    async def set_hvac_mode(self, mode: str) -> None:
+        """Restore the original on/off control through the CFG block."""
+        if mode not in ("on", "off"):
+            raise ValueError(f"Unsupported HVAC mode: {mode}")
+        await self._update_setting(0, 1 if mode == "on" else 0)
 
     async def set_compressor_power_limit(self, index: int) -> None:
-        """Set compressor power limit.
-
-        WiFiControl stores the KKBlimit list index in settings byte 9:
-        0 is no limit, 1 is 10%, ..., 9 is 90%.
-        """
+        """Set KKBlimit in CFG byte 9 (0 unlimited, 1..9 for 10%..90%)."""
         if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index <= 9:
-            raise ValueError(
-                "Compressor power limit index must be 0 (no limit) or 1..9 (10%..90%), "
-                f"got {index!r}"
-            )
-        label = "no limit" if index == 0 else f"{index * 10}%"
-        _LOGGER.info("Setting compressor power limit to %s", label)
-        await self._send_one_setting(9, index)
+            raise ValueError(f"Compressor power limit index must be 0..9, got {index!r}")
+        await self._update_setting(9, index)
+
 
 class temzit_state:
     def __init__(
@@ -373,7 +334,7 @@ class temzit_state:
     @property
     def consumption(self) -> float:
         """Power consumption in W (Pin).
-        
+
         Java: Pin = getWord(bArr, 30) / 10.0f
         Since we do data[2:], offset 30 in full packet = offset 28 in self.data
         """
@@ -384,7 +345,7 @@ class temzit_state:
     @property
     def target_indoor_temp(self) -> float:
         """Target indoor temperature (TroomSet) from ACTUAL_STATE packet.
-        
+
         Java: TroomSet = bArr[51] & 255
         Since we do data[2:], offset 51 in full packet = offset 49 in self.data
         """
@@ -396,7 +357,7 @@ class temzit_state:
     @property
     def target_water_temp(self) -> float:
         """Target water temperature (TwaterSet) from ACTUAL_STATE packet.
-        
+
         Java: TwaterSet = bArr[52] & 255
         Since we do data[2:], offset 52 in full packet = offset 50 in self.data
         """
@@ -408,7 +369,7 @@ class temzit_state:
     @property
     def target_hotwater_temp(self) -> float:
         """Target hot water temperature (TgvsSet) from ACTUAL_STATE packet.
-        
+
         Java: TgvsSet = bArr[53] & 255
         Since we do data[2:], offset 53 in full packet = offset 51 in self.data
         """
@@ -416,6 +377,11 @@ class temzit_state:
         if len(self.data) > 51:
             return float(self.data[51])
         return 0.0
+
+    @property
+    def compressor_limit_index(self) -> int:
+        """Active KKB limit: state payload offset 52, full packet byte 54."""
+        return self.data[52]
 
     @property
     def heat_power(self) -> float:
@@ -428,7 +394,7 @@ class temzit_state:
     @property
     def flow(self) -> float:
         """Liquid speed in L/min.
-        
+
         Java: Flow = getWord(bArr, 20) & 255
         Since we do data[2:], offset 20 in full packet = offset 18 in self.data
         Java takes only low byte, so we need to extract byte 18 (not 16-bit word).
@@ -444,7 +410,7 @@ class temzit_state:
     @property
     def error(self) -> int:
         """Error code (Failures).
-        
+
         Java: Failures = getWord(bArr, 32)
         Since we do data[2:], offset 32 in full packet = offset 30 in self.data
         """
@@ -462,7 +428,7 @@ class temzit_state:
     @property
     def compressor1(self) -> int:
         """Compressor 1 frequency in Hz.
-        
+
         Java: CompFreq = getWord(bArr, 24) & 255
         Since we do data[2:], offset 24 in full packet = offset 22 in self.data
         Java takes only low byte from 16-bit word
@@ -476,7 +442,7 @@ class temzit_state:
     @property
     def main_heater_is_on(self) -> bool:
         """Main heater (TEN) state.
-        
+
         Protocol: Состояние ТЭНа at offset 24 (16-bit)
         Since we do data[2:], offset 24 in full packet = offset 22 in self.data
         """
@@ -486,7 +452,7 @@ class temzit_state:
     @property
     def boiler_heater_is_on(self) -> bool:
         """Boiler heater state.
-        
+
         Protocol: Состояние нагревателя в БКН at offset 26 (16-bit)
         Since we do data[2:], offset 26 in full packet = offset 24 in self.data
         """
@@ -505,51 +471,28 @@ class temzit_state:
 
 
 class temzit_settings:
-    def __init__(self, data) -> None:
-        # Store full response including command byte
-        self.raw_data = data
-        # CONFIG_MAIN response: 0x02 | settings 30 bytes | reserve 31 bytes | CS 2 bytes
-        # Java unpackData: for SETTINGS (0x02), extracts bytes 2-31 (30 bytes) into config string
-        # Java sendPacket: for SEND_SETTINGS (0x35), uses only first 26 bytes from config
-        if len(data) > 32:
-            # Extract settings array: bytes 2-31 (30 bytes total)
-            # But we'll only use first 26 bytes for sending (as Java does)
-            full_settings = bytearray(data[2:32])  # bytes 2-31 (30 bytes)
-            self.data = bytearray(full_settings[0:26])  # Only first 26 bytes for sending
-        elif len(data) > 2:
-            # Fallback: if response is shorter, take what we can
-            available = min(26, len(data) - 2)
-            self.data = bytearray(data[2:2+available])
-            # Pad with zeros if needed
-            if len(self.data) < 26:
-                self.data.extend(bytearray(26 - len(self.data)))
-        else:
-            self.data = bytearray(26)  # Default: 26 zero bytes
+    def __init__(self, data: bytes) -> None:
+        # WiFiControl unpackData extracts bytes 2..31; SEND_SETTINGS writes
+        # the first 26 of them. Never synthesize missing configuration bytes.
+        if not packet_checksum_ok(data) or data[0] != SETTINGS_PACKET_TYPE:
+            raise TemzitApiClientCommunicationError("Invalid settings frame")
+        self.raw_data = bytes(data)
+        self.data = bytearray(data[2:28])
 
     def convert(self, s: int, e: int) -> int:
         """Convert bytes to integer (for reading from response)."""
         return int.from_bytes(self.data[s:e], byteorder="little", signed=True)
-    
-    @property
-    def mode(self) -> int:
-        """Operating mode from settings byte 0."""
-        return self.data[0] & 0xFF
-
-    @property
-    def compressor_limit_index(self) -> int:
-        """KKBlimit index from settings byte 9. 0 means no limit."""
-        return self.data[9] & 0xFF
 
     def set_byte(self, offset: int, value: int) -> None:
         """Set a single byte at offset (0-25 for settings array).
-        
+
         Based on Java implementation, settings array is 26 bytes.
         """
         if 0 <= offset < 26:
             self.data[offset] = value & 0xFF
         else:
             raise ValueError(f"Offset {offset} out of range (0-25)")
-    
+
     def set_short(self, offset: int, value: int) -> None:
         """Set a 16-bit signed integer at offset (little-endian)."""
         if 0 <= offset < 25:  # Need 2 bytes, so max offset is 25
@@ -557,10 +500,10 @@ class temzit_settings:
             self.data[offset:offset+2] = value_bytes
         else:
             raise ValueError(f"Offset {offset} out of range (0-24 for 16-bit value)")
-    
+
     def to_bytes(self) -> bytes:
         """Convert settings to bytes for sending according to Java implementation.
-        
+
         Java SimpleClient.sendPacket() for SEND_SETTINGS (0x35):
         - bArr[0] = 0x35 (command)
         - bArr[1] = 26 (data length)
@@ -568,7 +511,7 @@ class temzit_settings:
         - bArr[28..30] = 0 (reserved, but not used in Java)
         - bArr[31] = checksum (CalcCRC calculates sum of bytes 0-30, writes to 31)
         Total: 32 bytes
-        
+
         CalcCRC: sum of bytes 0 to i-1, write to byte i
         """
         # Build packet according to Java implementation
@@ -581,9 +524,9 @@ class temzit_settings:
         # Calculate checksum: sum of bytes 0-30, write to byte 31
         checksum = sum(packet[0:31]) & 0xFF
         packet[31] = checksum
-        
-        _LOGGER.debug("Sending CFG packet (Java format): cmd=0x%02X, len=0x%02X, data_len=%d, checksum=0x%02X", 
+
+        _LOGGER.debug("Sending CFG packet (Java format): cmd=0x%02X, len=0x%02X, data_len=%d, checksum=0x%02X",
                     0x35, 26, len(self.data), checksum)
         _LOGGER.debug("Packet hex: %s", packet.hex())
-        
+
         return bytes(packet)

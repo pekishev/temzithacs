@@ -19,7 +19,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 
 
 class CompressorPowerLimitSelect(TemzitEntity, SelectEntity):
-    """Limit of compressor power, settings byte 9 in the WiFiControl app."""
+    """Show the active limit and change the main configuration limit."""
 
     _attr_name = "Ограничение мощности компрессора"
     _attr_translation_key = "compressor_power_limit"
@@ -36,16 +36,21 @@ class CompressorPowerLimitSelect(TemzitEntity, SelectEntity):
 
     @property
     def available(self) -> bool:
-        """Unavailable until a settings packet has been read."""
-        return super().available and self.coordinator.settings is not None
+        """Unavailable without a recognized active limit from the state poll."""
+        state = self.coordinator.data
+        return (
+            super().available
+            and state is not None
+            and 0 <= state.compressor_limit_index < len(COMPRESSOR_POWER_LIMIT_OPTIONS)
+        )
 
     def _apply_limit(self) -> None:
         """Copy the KKBlimit index into the select option."""
-        settings = self.coordinator.settings
-        if settings is None:
+        state = self.coordinator.data
+        if state is None:
             self._attr_current_option = None
             return
-        index = settings.compressor_limit_index
+        index = state.compressor_limit_index
         if 0 <= index < len(COMPRESSOR_POWER_LIMIT_OPTIONS):
             self._attr_current_option = COMPRESSOR_POWER_LIMIT_OPTIONS[index]
             return

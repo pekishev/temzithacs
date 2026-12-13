@@ -51,21 +51,6 @@
                     "90": "90%"
                 }
             }
-        },
-        "climate": {
-            "heating": {
-                "name": "Обогрев дома",
-                "state_attributes": {
-                    "preset_mode": {
-                        "state": {
-                            "heat": "Нагрев",
-                            "fast_heat": "Быстрый нагрев",
-                            "heater_only": "Только ТЭН"
-                        }
-                    }
-                }
-            }
         }
     }
 }
-

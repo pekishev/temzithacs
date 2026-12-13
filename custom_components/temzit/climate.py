@@ -3,26 +3,14 @@ from __future__ import annotations
 
 import logging
 
-from homeassistant.components.climate import (
-    ClimateEntity,
-    ClimateEntityFeature,
-    HVACAction,
-    HVACMode,
-)
+from homeassistant.components.climate import ClimateEntity, HVACMode, ClimateEntityFeature
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import callback
 
-from .const import (
-    DOMAIN,
-    HVAC_TO_MODE,
-    OPERATION_MODES,
-    PRESET_FAST_HEAT,
-    PRESET_HEAT,
-    PRESET_HEATER_ONLY,
-    PRESET_TO_MODE,
-)
-from .coordinator import TemzitUpdateCoordinator
 from .entity import TemzitEntity, temzit_update
+from .coordinator import TemzitUpdateCoordinator
+
+from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,9 +20,10 @@ async def async_setup_entry(
     entry,
     async_add_entities,
 ) -> None:
-    """Add climate entity for the heat pump."""
+    """Add cover for passed config_entry in HA."""
 
     coordinator = hass.data[DOMAIN][entry.entry_id]
+    # Add all entities to HA
     async_add_entities(
         [
             TemzitClimate(coordinator),
@@ -43,18 +32,12 @@ async def async_setup_entry(
 
 
 class TemzitClimate(TemzitEntity, ClimateEntity):
-    """House heating and cooling. One settings byte holds the operating mode."""
-
+    """Representation of a Climate."""
     _attr_name = "Обогрев дома"
-    _attr_translation_key = "heating"
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
-    _attr_supported_features = (
-        ClimateEntityFeature.TARGET_TEMPERATURE | ClimateEntityFeature.PRESET_MODE
-    )
-    _attr_hvac_modes = [HVACMode.OFF, HVACMode.HEAT, HVACMode.COOL]
+    _attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE
+    _attr_hvac_modes = [HVACMode.HEAT, HVACMode.OFF]
     _attr_hvac_mode = HVACMode.OFF
-    _attr_preset_modes = [PRESET_HEAT, PRESET_FAST_HEAT, PRESET_HEATER_ONLY]
-    _attr_preset_mode = None
     _attr_is_aux_heat = False
     _attr_min_temp = 5.0
     _attr_max_temp = 50.0
@@ -65,25 +48,6 @@ class TemzitClimate(TemzitEntity, ClimateEntity):
         super().__init__(coordinator)
         self._attr_unique_id = coordinator.config_entry.entry_id + "_climate"
 
-    def _apply_operation(self) -> None:
-        """Show the configured mode, and the live action separately."""
-        running = self.coordinator.data.state
-        settings = self.coordinator.settings
-        configured = settings.mode if settings is not None else None
-        if configured in OPERATION_MODES:
-            hvac_name, preset = OPERATION_MODES[configured]
-            self._attr_hvac_mode = HVACMode(hvac_name)
-            self._attr_preset_mode = preset
-        else:
-            self._attr_preset_mode = None
-            if running == 5:
-                self._attr_hvac_mode = HVACMode.COOL
-            elif running == 0:
-                self._attr_hvac_mode = HVACMode.OFF
-            else:
-                self._attr_hvac_mode = HVACMode.HEAT
-        self._attr_hvac_action = _hvac_action(running, configured)
-
     @callback
     @temzit_update
     def _handle_coordinator_update(self) -> None:
@@ -91,10 +55,12 @@ class TemzitClimate(TemzitEntity, ClimateEntity):
         if self.coordinator.data is None:
             self.async_write_ha_state()
             return
+        state = self.coordinator.data.state
         self._attr_current_temperature = self.coordinator.data.return_temp
         self._attr_target_temperature = self.coordinator.data.target_water_temp
+        # State 0 = off, non-zero = on
+        self._attr_hvac_mode = HVACMode.OFF if state == 0 else HVACMode.HEAT
         self._attr_is_aux_heat = self.coordinator.data.main_heater_is_on
-        self._apply_operation()
         self.async_write_ha_state()
 
     async def async_set_temperature(self, **kwargs) -> None:
@@ -105,56 +71,50 @@ class TemzitClimate(TemzitEntity, ClimateEntity):
 
         try:
             await self.coordinator.client.set_target_temperature(temperature)
+            # Request coordinator update to get new state
             await self.coordinator.async_request_refresh()
+        except NotImplementedError:
+            _LOGGER.warning("Setting temperature is not yet implemented in the API")
         except Exception as err:
             _LOGGER.error("Error setting temperature: %s", err)
             raise
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode | str) -> None:
-        """Set stop, heat or cool. Heat variants are presets."""
-        if isinstance(hvac_mode, HVACMode):
-            mode_name = hvac_mode.value
-        elif isinstance(hvac_mode, str):
-            mode_name = hvac_mode.lower()
-        else:
-            raise ValueError(f"Unsupported HVAC mode: {hvac_mode!r}")
+        """Set new target hvac mode.
 
-        if mode_name not in HVAC_TO_MODE:
-            raise ValueError(
-                f"HVAC mode {hvac_mode} is not supported. "
-                f"Supported modes: {self._attr_hvac_modes}"
-            )
+        Args:
+            hvac_mode: HVAC mode as HVACMode enum or string ('off', 'heat', etc.)
+        """
+        # Validate and normalize hvac_mode
+        if hvac_mode is None:
+            _LOGGER.error("HVAC mode is None, cannot set")
+            raise ValueError("HVAC mode cannot be None")
+
+        # Convert string to HVACMode if needed
+        if isinstance(hvac_mode, str):
+            hvac_mode_str = hvac_mode.lower()
+            if hvac_mode_str == "off":
+                hvac_mode = HVACMode.OFF
+            elif hvac_mode_str == "heat":
+                hvac_mode = HVACMode.HEAT
+            else:
+                _LOGGER.error("Unsupported HVAC mode string: %s", hvac_mode)
+                raise ValueError(f"Unsupported HVAC mode: {hvac_mode}")
+
+        # Validate that mode is in supported modes
+        if hvac_mode not in self._attr_hvac_modes:
+            _LOGGER.error("HVAC mode %s is not in supported modes: %s", hvac_mode, self._attr_hvac_modes)
+            raise ValueError(f"HVAC mode {hvac_mode} is not supported. Supported modes: {self._attr_hvac_modes}")
 
         try:
-            await self.coordinator.client.set_operation_mode(HVAC_TO_MODE[mode_name])
+            # Convert HVACMode to API string
+            mode_str = "on" if hvac_mode == HVACMode.HEAT else "off"
+            _LOGGER.debug("Setting HVAC mode: %s -> %s", hvac_mode, mode_str)
+            await self.coordinator.client.set_hvac_mode(mode_str)
+            # Request coordinator update to get new state
             await self.coordinator.async_request_refresh()
+        except NotImplementedError:
+            _LOGGER.warning("Setting HVAC mode is not yet implemented in the API")
         except Exception as err:
             _LOGGER.error("Error setting HVAC mode: %s", err)
             raise
-
-    async def async_set_preset_mode(self, preset_mode: str) -> None:
-        """Set normal heat, fast heat or heater-only."""
-        if preset_mode not in PRESET_TO_MODE:
-            raise ValueError(
-                f"Preset {preset_mode} is not supported. "
-                f"Supported presets: {self._attr_preset_modes}"
-            )
-        try:
-            await self.coordinator.client.set_operation_mode(PRESET_TO_MODE[preset_mode])
-            await self.coordinator.async_request_refresh()
-        except Exception as err:
-            _LOGGER.error("Error setting preset mode: %s", err)
-            raise
-
-
-def _hvac_action(running: int, configured: int | None) -> HVACAction:
-    """Map the live state word to a climate action."""
-    if running == 5:
-        return HVACAction.COOLING
-    if 1 <= running <= 4:
-        return HVACAction.HEATING
-    if running == 0 and configured not in (None, 0):
-        return HVACAction.IDLE
-    if running == 0:
-        return HVACAction.OFF
-    return HVACAction.IDLE

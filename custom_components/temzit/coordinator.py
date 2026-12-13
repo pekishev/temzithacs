@@ -30,7 +30,6 @@ class TemzitUpdateCoordinator(DataUpdateCoordinator):
     ) -> None:
         """Initialize."""
         self.client = client
-        self.settings = None
         super().__init__(
             hass=hass,
             logger=LOGGER,
@@ -43,19 +42,11 @@ class TemzitUpdateCoordinator(DataUpdateCoordinator):
         try:
             # Note: asyncio.TimeoutError and aiohttp.ClientError are already
             # handled by the data update coordinator.
+            # Include the client's bounded read retries after a settings write.
             async with asyncio.timeout(30):
-                # The controller accepts one TCP session at a time. A settings
-                # request sent immediately after a state request is dropped, so
-                # the compressor-limit select never receives its packet.
-                # Settings first, then a pause, then state: that order answers both.
-                try:
-                    self.settings = await self.client.fetch_settings()
-                except TemzitApiClientError as settings_error:
-                    LOGGER.debug(
-                        "Temzit settings poll failed, keeping the previous settings: %s",
-                        settings_error,
-                    )
-                await asyncio.sleep(2)
+                # Grab active context variables to limit data required to be fetched from API
+                # Note: using context is not required if there is no need or ability to limit
+                # data retrieved from API.
                 return await self.client.fetch_data()
         except TemzitApiClientAuthenticationError as exception:
             raise ConfigEntryAuthFailed(exception) from exception

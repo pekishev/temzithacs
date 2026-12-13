@@ -51,20 +51,6 @@
                     "90": "90%"
                 }
             }
-        },
-        "climate": {
-            "heating": {
-                "name": "Home heating",
-                "state_attributes": {
-                    "preset_mode": {
-                        "state": {
-                            "heat": "Heat",
-                            "fast_heat": "Fast heat",
-                            "heater_only": "Heater only"
-                        }
-                    }
-                }
-            }
         }
     }
 }
